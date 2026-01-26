@@ -702,6 +702,7 @@ from pyspark.sql.functions import (
 from pyspark.sql.types import (
     StructType, StructField, StringType, DoubleType, TimestampType, LongType
 )
+from pyspark.sql.streaming.state import GroupStateTimeout
 from datetime import datetime, timedelta
 from typing import Iterator, Tuple
 
@@ -809,12 +810,19 @@ def process_transaction_state(
     state.update({"transactions": filtered})
     state.setTimeoutDuration("15 minutes")
 
+# ===== DEFINE STATE SCHEMA =====
+from pyspark.sql.streaming.state import GroupStateTimeout
+state_schema = "user_id STRING, transactions ARRAY<STRUCT<transaction_id STRING, amount DOUBLE, event_time TIMESTAMP>>, last_updated TIMESTAMP"
+
 # ===== APPLY STATEFUL PROCESSING =====
 result = transactions_with_watermark \
     .groupBy(col("user_id")) \
-    .applyInPandas(
+    .applyInPandasWithState(
         func=process_transaction_state,
-        schema=output_schema
+        outputStructType=output_schema,
+        stateStructType=state_schema,
+        outputMode="update",
+        timeoutConf=GroupStateTimeout.EventTimeTimeout
     )
 
 # ===== WRITE OUTPUT =====
