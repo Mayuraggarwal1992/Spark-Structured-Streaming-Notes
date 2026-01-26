@@ -705,6 +705,7 @@ from pyspark.sql.types import (
 from pyspark.sql.streaming.state import GroupStateTimeout
 from datetime import datetime, timedelta
 from typing import Iterator, Tuple
+import pandas as pd
 
 # ===== CREATE SPARK SESSION =====
 spark = SparkSession.builder \
@@ -799,16 +800,24 @@ def process_transaction_state(
     count = len(filtered)
     total = sum(float(t["amount"]) for t in filtered) if filtered else 0.0
     
-    # Yield output
+    # Yield output (return as iterator of pandas DataFrames)
     yield pd.DataFrame({
-        "user_id": user_id,
-        "transaction_count": count,
-        "total_amount": total if total else 0.0
+        "user_id": [user_id],
+        "transaction_count": [count],
+        "total_amount": [total]
     })
     
-    # Update state
+    # Update state for next batch
     state.update({"transactions": filtered})
-    state.setTimeoutDuration("15 minutes")
+    
+    # Set timeout timestamp
+    # Convert latest event timestamp to milliseconds and add 15 minutes (900,000 ms)
+    # If no new transactions arrive within 15 minutes (event time),
+    # hasTimedOut will be True on next invocation
+    if new_txns:
+        latest_timestamp_ms = int(new_txns[-1]["event_time"].timestamp() * 1000)
+        timeout_ms = latest_timestamp_ms + 900000  # 15 minutes in milliseconds
+        state.setTimeoutTimestamp(timeout_ms)
 
 # ===== DEFINE STATE SCHEMA =====
 from pyspark.sql.streaming.state import GroupStateTimeout
@@ -868,6 +877,510 @@ Event @ 10:09:00 (1 min ago)   ✓ Accepted (before watermark)
 - Watermark drops late events before function sees them
 - Your age filter (5 min) works on remaining events
 - Together they manage memory and correctness
+
+---
+
+## `setTimeoutDuration()` vs `setTimeoutTimestamp()` - Deep Dive
+
+### How Spark Automatically Tracks Latest Event Timestamp
+
+**The Key Question:** How does Spark know the latest event timestamp when you call `setTimeoutDuration()`?
+
+**Answer:** Spark's GroupState object internally tracks the **latest event_time** from the watermark and event stream for each group.
+
+```python
+# Inside Spark's GroupState (you don't see this, but it happens automatically):
+class GroupState:
+    def __init__(self):
+        self.latestTimestamp = None  # Tracks latest event_time
+        self.timeoutDuration = None
+    
+    def setTimeoutDuration(self, duration_str):
+        # Spark calculates:
+        # timeout_point = latestTimestamp + parse(duration_str)
+        # Example: 10:05:00 + 15 minutes = 10:20:00
+```
+
+---
+
+### Example: User 123 Transaction Stream
+
+Let's trace through your rolling window with both approaches:
+
+#### **Scenario: User 123 transactions arriving**
+
+```
+Batch 1 arrives at 10:05:00:
+  Events in batch:
+  - user_123 @ 10:05:00, amount: $50
+  - user_123 @ 10:05:15, amount: $75
+  - user_123 @ 10:05:30, amount: $100
+
+Batch 2 arrives at 10:07:45:
+  Events in batch:
+  - user_123 @ 10:07:45, amount: $60
+  - user_123 @ 10:07:50, amount: $85
+
+Batch 3 arrives at 10:11:30:
+  Events in batch:
+  - user_123 @ 10:11:30, amount: $90
+
+Then silence for 15+ minutes...
+
+Batch 4 arrives at 10:30:00:
+  No events for user_123
+```
+
+---
+
+### Approach 1: Using `setTimeoutDuration("15 minutes")`
+
+```python
+# Your function:
+def process_transaction_state(key, pdfs, state):
+    user_id = key[0]
+    
+    # ... load state, merge, filter logic ...
+    
+    # At the end:
+    state.update({"transactions": filtered})
+    state.setTimeoutDuration("15 minutes")  # ← Simple!
+```
+
+**How Spark handles this internally:**
+
+```
+BATCH 1 (arrives at 10:05:00):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called         │
+  │                                         │
+  │ Input events: 10:05:00, 10:05:15, 10:05:30
+  │                                         │
+  │ Spark internally knows:                │
+  │   latestEventTime = 10:05:30  ← Latest in batch
+  │                                         │
+  │ When you call:                         │
+  │   state.setTimeoutDuration("15 minutes")
+  │                                         │
+  │ Spark calculates:                      │
+  │   timeout = 10:05:30 + 15 min         │
+  │   timeout = 10:20:30                   │
+  │                                         │
+  │ Timeout set to: 10:20:30               │
+  └─────────────────────────────────────────┘
+
+BATCH 2 (arrives at 10:07:45):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called again   │
+  │                                         │
+  │ Input events: 10:07:45, 10:07:50       │
+  │                                         │
+  │ Spark internally knows:                │
+  │   latestEventTime = 10:07:50  ← NEW latest
+  │                                         │
+  │ When you call:                         │
+  │   state.setTimeoutDuration("15 minutes")
+  │                                         │
+  │ Spark recalculates:                    │
+  │   timeout = 10:07:50 + 15 min         │
+  │   timeout = 10:22:50  ← MOVED FORWARD! │
+  │                                         │
+  │ Timeout updated to: 10:22:50           │
+  └─────────────────────────────────────────┘
+
+BATCH 3 (arrives at 10:11:30):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called again   │
+  │                                         │
+  │ Input events: 10:11:30                 │
+  │                                         │
+  │ Spark internally knows:                │
+  │   latestEventTime = 10:11:30  ← NEW latest
+  │                                         │
+  │ When you call:                         │
+  │   state.setTimeoutDuration("15 minutes")
+  │                                         │
+  │ Spark recalculates:                    │
+  │   timeout = 10:11:30 + 15 min         │
+  │   timeout = 10:26:30  ← MOVED FORWARD AGAIN!
+  │                                         │
+  │ Timeout updated to: 10:26:30           │
+  └─────────────────────────────────────────┘
+
+BATCH 4 (arrives at 10:30:00 - NO new events for user_123):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called for     │
+  │ TIMEOUT handling (empty pdfs)           │
+  │                                         │
+  │ Input events: (empty)                  │
+  │                                         │
+  │ Spark internally knows:                │
+  │   latestEventTime = 10:11:30 ← NOT updated
+  │   currentWatermarkTime = 10:30:00      │
+  │   previousTimeout = 10:26:30           │
+  │                                         │
+  │ Spark checks:                          │
+  │   Is currentWatermarkTime > timeout?   │
+  │   Is 10:30:00 > 10:26:30? YES!         │
+  │                                         │
+  │ Result:                                │
+  │   state.hasTimedOut = True ✓           │
+  │   → state.remove() called              │
+  │   → User 123 state deleted from memory │
+  └─────────────────────────────────────────┘
+```
+
+**Summary: Spark automatically uses the latest event_time from watermark**
+
+---
+
+### Approach 2: Using `setTimeoutTimestamp(timeout_ms)`
+
+```python
+# Your function:
+def process_transaction_state(key, pdfs, state):
+    user_id = key[0]
+    
+    # ... load state, merge, filter logic ...
+    
+    # At the end:
+    state.update({"transactions": filtered})
+    
+    # Manual calculation:
+    if new_txns:
+        latest_timestamp_ms = int(new_txns[-1]["event_time"].timestamp() * 1000)
+        timeout_ms = latest_timestamp_ms + 900000  # 15 min in ms
+        state.setTimeoutTimestamp(timeout_ms)  # ← You calculate it
+```
+
+**How this works step-by-step:**
+
+```
+BATCH 1 (arrives at 10:05:00):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called         │
+  │                                         │
+  │ new_txns[-1]["event_time"] = 10:05:30  │
+  │                                         │
+  │ Your code:                             │
+  │ latest_timestamp_ms = int(             │
+  │   10:05:30.timestamp() * 1000           │
+  │ )                                       │
+  │ = 1706245530000 ms                      │
+  │                                         │
+  │ timeout_ms = 1706245530000 + 900000    │
+  │           = 1706246430000 ms            │
+  │           = 10:20:30 (in human time)   │
+  │                                         │
+  │ state.setTimeoutTimestamp(timeout_ms)  │
+  │ Timeout set to: 10:20:30               │
+  └─────────────────────────────────────────┘
+
+BATCH 2 (arrives at 10:07:45):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called again   │
+  │                                         │
+  │ new_txns[-1]["event_time"] = 10:07:50  │
+  │                                         │
+  │ Your code:                             │
+  │ latest_timestamp_ms = int(             │
+  │   10:07:50.timestamp() * 1000           │
+  │ )                                       │
+  │ = 1706245670000 ms                      │
+  │                                         │
+  │ timeout_ms = 1706245670000 + 900000    │
+  │           = 1706246570000 ms            │
+  │           = 10:22:50 (in human time)   │
+  │                                         │
+  │ state.setTimeoutTimestamp(timeout_ms)  │
+  │ Timeout updated to: 10:22:50           │
+  └─────────────────────────────────────────┘
+
+BATCH 3 (arrives at 10:11:30):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called again   │
+  │                                         │
+  │ new_txns[-1]["event_time"] = 10:11:30  │
+  │                                         │
+  │ Your code:                             │
+  │ latest_timestamp_ms = int(             │
+  │   10:11:30.timestamp() * 1000           │
+  │ )                                       │
+  │ = 1706245890000 ms                      │
+  │                                         │
+  │ timeout_ms = 1706245890000 + 900000    │
+  │           = 1706246790000 ms            │
+  │           = 10:26:30 (in human time)   │
+  │                                         │
+  │ state.setTimeoutTimestamp(timeout_ms)  │
+  │ Timeout updated to: 10:26:30           │
+  └─────────────────────────────────────────┘
+
+BATCH 4 (arrives at 10:30:00 - NO new events):
+  ┌─────────────────────────────────────────┐
+  │ process_transaction_state called for     │
+  │ TIMEOUT handling (empty pdfs)           │
+  │                                         │
+  │ if new_txns:                           │
+  │    ← FALSE! (empty list)                │
+  │                                         │
+  │ No timeout timestamp set in this call   │
+  │ (because no new transactions)           │
+  │                                         │
+  │ Spark checks previous timeout:          │
+  │   previousTimeout = 10:26:30            │
+  │   currentWatermarkTime = 10:30:00       │
+  │   Is 10:30:00 > 10:26:30? YES!         │
+  │                                         │
+  │ Result:                                │
+  │   state.hasTimedOut = True ✓           │
+  │   → state.remove() called              │
+  │   → User 123 state deleted from memory │
+  └─────────────────────────────────────────┘
+```
+
+---
+
+### Side-by-Side Comparison
+
+| Aspect | `setTimeoutDuration()` | `setTimeoutTimestamp()` |
+|--------|------------------------|------------------------|
+| **Who calculates?** | Spark (automatic) | You (manual) |
+| **What Spark uses?** | Watermark's latest event_time | Your calculated value |
+| **Code complexity** | 1 line | 3-4 lines |
+| **When called?** | Every batch | Only if new_txns exist |
+| **Timeout recalc** | Automatic on each batch | Manual, controlled by you |
+| **Error prone?** | Less (Spark handles it) | More (your calculation) |
+| **Flexibility** | Low | High |
+
+---
+
+### Key Insight: How Spark Knows Latest Event Time
+
+Spark tracks this internally through the **watermark mechanism**:
+
+```python
+# Simplified view of what Spark does:
+
+class GroupStateManager:
+    def __init__(self):
+        self.groups = {}  # {group_key: GroupState}
+    
+    def processGroup(self, group_key, events, state):
+        # Update watermark's latest timestamp
+        for event in events:
+            self.watermark.advanceTime(event.event_time)
+        
+        # Call your function
+        result = user_function(group_key, events, state)
+        
+        # If you call setTimeoutDuration:
+        if state.timeoutDuration:
+            # Spark automatically uses watermark time:
+            state.timeoutPoint = self.watermark.latestTime + parse(state.timeoutDuration)
+        
+        return result
+```
+
+The watermark is the single source of truth for "what is the latest event time Spark has seen globally".
+
+---
+
+### Which Should You Use?
+
+**Use `setTimeoutDuration("15 minutes")` when:**
+```python
+# Simple case - same timeout for all users
+state.setTimeoutDuration("15 minutes")
+# ✅ Cleaner code
+# ✅ Spark handles calculation
+# ✅ Less chance of bugs
+```
+
+**Use `setTimeoutTimestamp(timeout_ms)` when:**
+```python
+# Case 1: Conditional timeout
+if transaction_count > 10:
+    # High risk: keep longer
+    timeout_ms = latest_timestamp_ms + 1800000  # 30 min
+else:
+    # Low risk: clean sooner
+    timeout_ms = latest_timestamp_ms + 300000   # 5 min
+state.setTimeoutTimestamp(timeout_ms)
+
+# Case 2: Educational/Debug - explicit control
+# You see exactly what timeout is being set
+```
+
+---
+
+## `setTimeoutDuration()` vs `setTimeoutTimestamp()`
+
+### Understanding the Two Timeout Approaches
+
+Both methods control when state expires, but they work differently:
+
+#### **1. setTimeoutDuration("15 minutes")** - Relative Timeout
+
+**What it does:**
+- Takes a **duration string** (relative time)
+- Automatically calculates: `latest_event_time + 15 minutes`
+- Timeout moves forward with each new event
+
+**When to use:**
+- Simple cases: "keep state for 15 minutes of inactivity"
+- Most common use case
+- Easy to understand and maintain
+
+**Example timeline:**
+```
+Batch 1 (10:05:00):
+  → Set timeout: 10:05:00 + 15 min = 10:20:00
+  → state.setTimeoutDuration("15 minutes")
+
+Batch 2 (10:07:45):
+  → Set timeout: 10:07:45 + 15 min = 10:22:45  ← Moved forward!
+  → state.setTimeoutDuration("15 minutes")
+
+Batch 3 (10:22:46) - No new data:
+  → Latest event: 10:07:45
+  → Current time: 10:22:46
+  → Timeout: 10:22:45 (already passed!)
+  → hasTimedOut = True ✓
+```
+
+**Code:**
+```python
+state.setTimeoutDuration("15 minutes")
+```
+
+---
+
+#### **2. setTimeoutTimestamp(timeout_ms)** - Absolute Timeout
+
+**What it does:**
+- Takes an **absolute millisecond timestamp**
+- You calculate the exact timeout point
+- Timeout is fixed unless you update it again
+- Gives full control over timeout logic
+
+**When to use:**
+- Custom timeout logic based on business rules
+- Different timeouts for different users
+- Conditional timeouts
+- Advanced state management
+
+**Example timeline:**
+```
+Batch 1 (10:05:00):
+  → latest_timestamp_ms = 1706245500000 (10:05:00 in ms)
+  → timeout_ms = 1706245500000 + 900000 = 1706246400000 (10:20:00)
+  → state.setTimeoutTimestamp(1706246400000)
+
+Batch 2 (10:07:45):
+  → latest_timestamp_ms = 1706245665000 (10:07:45 in ms)
+  → timeout_ms = 1706245665000 + 900000 = 1706246565000 (10:22:45)
+  → state.setTimeoutTimestamp(1706246565000)  ← Updated!
+
+Batch 3 (10:22:46):
+  → Latest event: 10:07:45
+  → Current time: 10:22:46
+  → Timeout: 10:22:45 (already passed!)
+  → hasTimedOut = True ✓
+```
+
+**Code:**
+```python
+if new_txns:
+    latest_timestamp_ms = int(new_txns[-1]["event_time"].timestamp() * 1000)
+    timeout_ms = latest_timestamp_ms + 900000  # 15 minutes in ms
+    state.setTimeoutTimestamp(timeout_ms)
+```
+
+---
+
+### Comparison Table
+
+| Aspect | `setTimeoutDuration()` | `setTimeoutTimestamp()` |
+|--------|------------------------|------------------------|
+| **Input** | Duration string ("15 minutes") | Millisecond timestamp (long) |
+| **Calculation** | Automatic (Spark calculates) | Manual (you calculate) |
+| **Timeout point** | Relative (moves with events) | Absolute (fixed until updated) |
+| **Flexibility** | Limited | High |
+| **Complexity** | Simple | Moderate |
+| **Control** | Low | High |
+| **Common use** | 95% of cases | Custom logic cases |
+
+---
+
+### When to Choose Each
+
+**Use `setTimeoutDuration("15 minutes")` when:**
+```python
+# Standard case: Remove inactive users after 15 minutes
+state.setTimeoutDuration("15 minutes")
+
+# Simple, clean, Spark handles calculation
+# Best for: Rolling windows, fraud detection, session tracking
+```
+
+**Use `setTimeoutTimestamp(timeout_ms)` when:**
+```python
+# Case 1: Conditional timeout based on transaction count
+if transaction_count > 10:
+    # High-risk users: keep longer
+    timeout_ms = latest_timestamp_ms + 1800000  # 30 minutes
+else:
+    # Low-risk users: clean up sooner
+    timeout_ms = latest_timestamp_ms + 300000   # 5 minutes
+state.setTimeoutTimestamp(timeout_ms)
+
+# Case 2: Timeout based on amount
+if total_amount > 5000:
+    # Large transactions: keep for full 15 min
+    timeout_ms = latest_timestamp_ms + 900000
+else:
+    # Small transactions: cleanup after 5 min
+    timeout_ms = latest_timestamp_ms + 300000
+state.setTimeoutTimestamp(timeout_ms)
+
+# Case 3: Time-based routing
+current_hour = datetime.fromtimestamp(new_txns[-1]["event_time"].timestamp()).hour
+if 22 <= current_hour or current_hour < 6:  # Night hours
+    # Keep longer during low traffic
+    timeout_ms = latest_timestamp_ms + 1800000  # 30 minutes
+else:
+    # Standard timeout during business hours
+    timeout_ms = latest_timestamp_ms + 900000   # 15 minutes
+state.setTimeoutTimestamp(timeout_ms)
+```
+
+---
+
+### Your Current Implementation
+
+Your code uses `setTimeoutTimestamp`:
+
+```python
+if new_txns:
+    latest_timestamp_ms = int(new_txns[-1]["event_time"].timestamp() * 1000)
+    timeout_ms = latest_timestamp_ms + 900000  # 15 minutes in milliseconds
+    state.setTimeoutTimestamp(timeout_ms)
+```
+
+**Benefits:**
+- ✅ More explicit control
+- ✅ Can extend timeout logic later
+- ✅ Clear calculation (15 min = 900,000 ms)
+- ✅ Educational (shows exact mechanism)
+
+**If you want simpler code:**
+You could replace with:
+```python
+state.setTimeoutDuration("15 minutes")
+```
+
+Both achieve the same result, but `setTimeoutTimestamp` gives you flexibility if requirements change.
 
 ---
 
