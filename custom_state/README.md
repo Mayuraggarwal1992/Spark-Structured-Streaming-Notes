@@ -854,7 +854,183 @@ Event @ 10:09:00 (1 min ago)   ✓ Accepted (before watermark)
 
 ---
 
-## Test the Complete Setup
+## Why `yield` Before `state.update()`?
+
+### The Order Matters for Correctness
+
+Your code has this order:
+
+```python
+# Step 5: Yield output first
+yield {
+    "user_id": user_id,
+    "transaction_count": transaction_count,
+    ...
+}
+
+# Step 6: Update state second
+state.update(new_state)
+state.setTimeoutDuration("15 minutes")
+```
+
+**This order is intentional and critical.**
+
+### What If You Reverse It?
+
+```python
+# WRONG: Update state first
+state.update(new_state)  # ← Checkpoint writes state to disk
+
+# Then yield output
+yield {...}  # ← Send output downstream
+
+# If crash here between update and yield:
+# ❌ State was persisted, but output never reached downstream!
+# ❌ Next restart loads state, system thinks data was processed
+# ❌ But fraud alert never reached the team!
+```
+
+### Why Yield First is Better
+
+```python
+# CORRECT: Yield output first
+yield {...}  # ← Alert sent to fraud team immediately
+
+# Then update state
+state.update(new_state)  # ← Checkpoint writes state to disk
+
+# If crash here between yield and update:
+# ✓ Alert already reached fraud team (business action taken)
+# ✓ State not yet saved (no harm)
+# ✓ Next batch reprocesses and re-saves state
+# ✓ Worst case: Team sees duplicate alert (not critical)
+```
+
+### The Principle: "Output > State"
+
+| Scenario | Impact |
+|----------|--------|
+| Output sent, state saved | Perfect ✓ |
+| Output sent, state NOT saved | Okay (state saved next batch) ✓ |
+| Output NOT sent, state saved | **Disaster** (business action lost) ❌ |
+
+**By yielding first, you guarantee:** "If this function executes, the downstream system will know about it."
+
+---
+
+## Understanding At-Most-Once Semantics
+
+Spark Structured Streaming with state provides **at-most-once** delivery for each micro-batch. Here's what it means:
+
+### What "At-Most-Once" Means
+
+Your data is processed **0 or 1 time, never more than once per source batch.**
+
+```
+Possible outcomes for a single micro-batch:
+
+1. Process SUCCESSFULLY
+   Input: [txn1, txn2, txn3]
+   ↓ (yield and state.update both succeed)
+   Output: Alert sent to downstream ✓
+   State: Saved to checkpoint ✓
+   Result: Data processed exactly once ✓
+
+2. Process PARTIALLY (output succeeds, state fails)
+   Input: [txn1, txn2, txn3]
+   ↓ (yield succeeds)
+   Output: Alert sent to downstream ✓
+   ↓ (state.update fails - crash)
+   State: NOT saved ❌
+   Next restart: Reprocesses same batch
+   Result: Output duplicated, state consistent ✓
+
+3. Process FAILS (both output and state fail)
+   Input: [txn1, txn2, txn3]
+   ↓ (crash before yield)
+   Output: Alert NEVER sent ❌
+   State: NOT saved ❌
+   Next restart: Reprocesses entire batch
+   Result: Data processed eventually ✓
+```
+
+### What It Does NOT Guarantee
+
+- **Exactly-once:** Not guaranteed (may see duplicate outputs)
+- **All-or-nothing:** Not guaranteed per batch (some outputs may succeed, state may fail)
+- **Ordered delivery:** Not guaranteed (batches may be reordered)
+
+### Why Yield Before Update Implements At-Most-Once Correctly
+
+```python
+Micro-batch execution:
+
+Time 1: yield(output)          ← Output committed
+        ↓
+Time 2: state.update(state)    ← State committed
+        ↓
+Time 3: Checkpoint written
+
+If crash at Time 2 (between output and state):
+- Output is already downstream (can't undo)
+- State will be reprocessed next batch
+- Worst case: Duplicate output (but output>state, so acceptable)
+
+If crash at Time 1 (before output):
+- Output never reached (can redo)
+- State never saved (can redo)
+- Next batch starts fresh
+- At-most-once: No output sent, so 0 times ✓
+```
+
+### Real-World Example
+
+**Your fraud system:**
+
+```python
+# Scenario: User 123 has 15 transactions (HIGH RISK)
+
+Batch execution:
+1. Load state: [txn1-txn10]
+2. Merge with new: [txn11-txn15]
+3. Filter by age: All 15 within 5 minutes
+4. Yield HIGH RISK alert
+   ↓
+   Alert reaches Kafka topic ✓
+   Fraud team receives notification ✓
+   
+5. state.update({transactions: [txn1-txn15]})
+   ↓
+   Checkpoint writes ✓
+   
+6. [SYSTEM CRASH]
+
+Result:
+- Fraud team saw the alert ✓ (action taken)
+- State saved on recovery ✓
+- At-most-once: Alert sent 1 time ✓
+```
+
+**Why this is better than reverse order:**
+
+```python
+# WRONG ORDER: Update first
+1. state.update({transactions: [txn1-txn15]})
+   ↓
+   Checkpoint writes ✓
+   
+2. Yield HIGH RISK alert
+   ↓
+   [SYSTEM CRASH HERE]
+   Alert NEVER sent ❌
+   
+3. Next restart loads state
+   State says: [txn1-txn15] already processed
+   Function skips (thinks already handled)
+   Alert never reaches fraud team ❌
+```
+
+---
 
 ### Terminal 1: Start netcat (data source)
 

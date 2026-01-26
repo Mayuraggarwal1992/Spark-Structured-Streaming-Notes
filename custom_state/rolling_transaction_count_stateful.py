@@ -137,14 +137,12 @@ def process_transaction_state(
     
     # ===== LOAD PREVIOUS STATE =====
     if state.exists:
-        previous_state = state.get
+        previous_state = state.get()
         transactions_list = previous_state.get("transactions", [])
     else:
         transactions_list = []
     
     # ===== COLLECT NEW TRANSACTIONS =====
-    import pandas as pd
-    
     new_transactions = []
     for pdf in pdfs:
         for row in pdf.to_dict('records'):
@@ -237,30 +235,8 @@ query = result_df \
     .start()
 
 # ============================================================================
-# OPTIONAL: Compare with window() approach
+# AWAIT TERMINATION
 # ============================================================================
-
-window_based = transactions \
-    .groupBy(
-        col("user_id"),
-        window(col("event_time"), "5 minutes")
-    ) \
-    .agg(
-        count("*").alias("transaction_count")
-    ) \
-    .select(
-        col("user_id"),
-        col("window.start").alias("window_start"),
-        col("window.end").alias("window_end"),
-        col("transaction_count")
-    )
-
-window_query = window_based \
-    .writeStream \
-    .outputMode("update") \
-    .format("console") \
-    .option("truncate", False) \
-    .start()
 
 try:
     spark.streams.awaitAnyTermination()
@@ -284,16 +260,16 @@ Terminal 2: Run this script
 Terminal 3: Send transactions
 
 Batch 1:
-  {"user_id": "user_123", "transaction_id": "txn_1", "amount": 50.0, "timestamp": "2024-01-26 10:05:00"}
-  {"user_id": "user_123", "transaction_id": "txn_2", "amount": 75.0, "timestamp": "2024-01-26 10:05:15"}
-  {"user_id": "user_123", "transaction_id": "txn_3", "amount": 100.0, "timestamp": "2024-01-26 10:05:30"}
+  {"user_id": "user_123", "transaction_id": "txn_1", "amount": 50.0, "timestamp": "2024-01-26T10:05:00Z"}
+  {"user_id": "user_123", "transaction_id": "txn_2", "amount": 75.0, "timestamp": "2024-01-26T10:05:15Z"}
+  {"user_id": "user_123", "transaction_id": "txn_3", "amount": 100.0, "timestamp": "2024-01-26T10:05:30Z"}
 
 Batch 2:
-  {"user_id": "user_123", "transaction_id": "txn_4", "amount": 60.0, "timestamp": "2024-01-26 10:07:45"}
-  {"user_id": "user_123", "transaction_id": "txn_5", "amount": 85.0, "timestamp": "2024-01-26 10:07:50"}
+  {"user_id": "user_123", "transaction_id": "txn_4", "amount": 60.0, "timestamp": "2024-01-26T10:07:45Z"}
+  {"user_id": "user_123", "transaction_id": "txn_5", "amount": 85.0, "timestamp": "2024-01-26T10:07:50Z"}
 
 Batch 3 (watch count DECREASE!):
-  {"user_id": "user_123", "transaction_id": "txn_6", "amount": 90.0, "timestamp": "2024-01-26 10:11:30"}
+  {"user_id": "user_123", "transaction_id": "txn_6", "amount": 90.0, "timestamp": "2024-01-26T10:11:30Z"}
 
 Expected Output:
   Batch 1: count=3, total=225.0
