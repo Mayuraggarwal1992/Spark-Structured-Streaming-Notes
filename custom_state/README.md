@@ -795,11 +795,11 @@ def process_transaction_state(
     total = sum(float(t["amount"]) for t in filtered) if filtered else 0.0
     
     # Yield output
-    yield {
+    yield pd.DataFrame({
         "user_id": user_id,
         "transaction_count": count,
         "total_amount": total if total else 0.0
-    }
+    })
     
     # Update state
     state.update({"transactions": filtered})
