@@ -697,10 +697,10 @@ def multi_output_function(key, pdfs, state):
 ```python
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
-    col, from_json, current_timestamp, window, count
+    col, from_json, current_timestamp
 )
 from pyspark.sql.types import (
-    StructType, StructField, StringType, DoubleType, TimestampType
+    StructType, StructField, StringType, DoubleType, TimestampType, LongType
 )
 from datetime import datetime, timedelta
 from typing import Iterator, Tuple
@@ -722,7 +722,11 @@ transaction_schema = StructType([
     StructField("timestamp", TimestampType(), True)
 ])
 
-output_schema = "user_id STRING, transaction_count LONG, total_amount DOUBLE"
+output_schema = StructType([
+    StructField("user_id", StringType(), True),
+    StructField("transaction_count", LongType(), True),
+    StructField("total_amount", DoubleType(), True)
+])
 
 # ===== READ STREAMING DATA =====
 raw_data = spark.readStream \
@@ -745,8 +749,8 @@ transactions = raw_data.select(
 
 # ===== WATERMARKING: Allow 10 min late arrivals =====
 transactions_with_watermark = transactions.withWatermark(
-    eventTime="event_time",
-    delayThreshold="10 minutes"
+    "event_time",
+    "10 minutes"
 )
 
 # ===== DEFINE STATE FUNCTION =====
@@ -761,21 +765,22 @@ def process_transaction_state(
     
     # Load previous state
     if state.exists:
-        previous_txns = state.get.get("transactions", [])
+        previous_txns = state.get()
+        transactions_list = previous_txns.get("transactions", [])
     else:
-        previous_txns = []
+        transactions_list = []
     
     # Merge with current batch
     new_txns = []
     for pdf in pdfs:
         for row in pdf.to_dict('records'):
             new_txns.append({
-                "id": row["transaction_id"],
+                "transaction_id": row["transaction_id"],
                 "amount": row["amount"],
                 "event_time": row["event_time"]
             })
     
-    all_txns = previous_txns + new_txns
+    all_txns = transactions_list + new_txns
     
     # Filter by age (5 minutes)
     if new_txns:
@@ -787,7 +792,7 @@ def process_transaction_state(
     
     # Compute metrics
     count = len(filtered)
-    total = sum(t["amount"] for t in filtered)
+    total = sum(float(t["amount"]) for t in filtered) if filtered else 0.0
     
     # Yield output
     yield {
