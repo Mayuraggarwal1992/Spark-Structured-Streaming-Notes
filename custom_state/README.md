@@ -763,6 +763,10 @@ def process_transaction_state(
     
     user_id = key[0]
     
+    # Check if state has timed out
+    if state.hasTimedOut:
+        state.remove()
+    
     # Load previous state
     if state.exists:
         previous_txns = state.get()
