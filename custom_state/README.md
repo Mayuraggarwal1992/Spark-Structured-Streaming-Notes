@@ -1,211 +1,101 @@
-# Rolling 5-Minute Transaction Count: The Right Way
+# Counting transactions in the last five minutes
 
-Complete guide to implementing rolling window aggregations using stateful processing in PySpark Structured Streaming.
+Imagine a customer makes six purchases. Spread across a day, that might be routine. Six purchases in five minutes might be worth a second look. A fraud check needs to know **how close together the purchases were**. A daily total can't tell us that.
 
----
+When a batch of payments comes in, we want to answer one question for each active user.
 
-## The Use Case
+> As of this user's latest transaction, how many purchases did they make in the last five minutes, including this one?
 
-**Problem:** Count transactions for each user within the last 5 minutes, with automatic detection of suspicious patterns based on transaction velocity.
+We use the time on the payment (event time). The example produces one result per user per micro-batch. If two payments arrive together, we report the count as of the later payment. A check that must score each payment individually would need to evaluate both timestamps separately.
 
-**Real-world context:** Fraud detection requires monitoring transaction patterns as they happen. You need:
-- Updated count as new transactions arrive
-- Count decreases as old transactions age out
-- Identify suspicious velocity (too many transactions too quickly)
-- Alert system to respond in real-time
+## Follow one customer's purchases
 
-**Example timeline:**
+Here are the six payments for `user_123` from the test data below. Assume they arrive in time order. The last column shows the running count so you can check the math. The bold counts are the three batch results.
 
-```
-User 123 transactions:
-10:05:00 - $50   (count in 5-min window = 1)
-10:05:15 - $75   (count in 5-min window = 2)
-10:05:30 - $100  (count in 5-min window = 3)
-...time passes...
-10:07:45 - $60   (count in 5-min window = 4)
-10:07:50 - $85   (count in 5-min window = 5)
-...more time passes...
-10:11:30 - $90   (count in 5-min window = 3) ← Count decreased!
-             ↑
-   First 3 transactions aged out
-   (older than 5 minutes)
-```
+| Batch | Payment | Event time | Amount | Five-minute count |
+| --- | --- | --- | ---: | ---: |
+| 1 | T1 | 10:05:00 | $50 | 1 |
+| 1 | T2 | 10:05:15 | $75 | 2 |
+| 1 | T3 | 10:05:30 | $100 | **3** |
+| 2 | T4 | 10:07:45 | $60 | 4 |
+| 2 | T5 | 10:07:50 | $85 | **5** |
+| 3 | T6 | 10:11:30 | $90 | **3** |
 
----
+**Why does buying something make the count go down?**
 
-## Why Other Window Types Don't Work
+At **10:07:50**, look back to **10:02:50**. Even the first payment is only 2 minutes 50 seconds old, so all five count. Together they add up to $370.
 
-### ❌ Tumbling Windows (Fixed Non-Overlapping)
+At **10:11:30**, look back to **10:06:30**. The first three payments are now too old. T4 and T5 still count, and T6 joins them. We lost three and gained one, leaving **3 payments totaling $235**.
 
-**How it works:**
-```
-Window 1: 10:00:00 - 10:04:59 (5 minutes)
-Window 2: 10:05:00 - 10:09:59 (5 minutes)
-Window 3: 10:10:00 - 10:14:59 (5 minutes)
+```text
+10:05:00  10:05:15  10:05:30    10:06:30    10:07:45  10:07:50     10:11:30
+   T1        T2        T3          |           T4        T5           T6
+          too old                  |<-------- last five minutes ------>|
 ```
 
-**Problem for our use case:**
-```
-10:05:00 - Txn1 ✓ (in window 1)
-10:05:15 - Txn2 ✓ (in window 2) ← Different window!
-10:05:30 - Txn3 ✓ (in window 2)
-10:07:45 - Txn4 ✓ (in window 2)
+The sample keeps a payment exactly five minutes old (`event_time >= cutoff`). A payment at 10:06:30 would still count at 10:11:30. One at 10:06:29 would drop out.
 
-Query at 10:07:45: "How many in last 5 minutes?"
-✓ Txn3 (2 min ago)
-✓ Txn4 (0 min ago)
-❌ Txn2 (2:30 min ago) - Should be included!
+## Why do the built-in windows give different answers?
 
-But tumbling window splits them across boundaries.
-Count from window = 2, but correct count = 3!
-```
+### Tumbling windows — how many payments fell in each five-minute block?
 
-**Why it fails:** Transactions don't align with fixed boundaries. A transaction that's 4:59 minutes old and another that's 0:01 minutes old may be in different windows.
+Think of a cashier starting a fresh tally at 10:00, 10:05, 10:10 and so on. Spark includes the start of each block and excludes its end. A payment at exactly 10:05:00 starts the **10:05** block.
 
----
+| Clock interval | Payments | Count |
+| --- | --- | ---: |
+| 10:00 up to 10:05 | None | 0 |
+| 10:05 up to 10:10 | T1–T5 | 5 |
+| 10:10 up to 10:15 | T6 | 1 |
 
-### ❌ Sliding Windows (Overlapping, Fixed Size)
+At 10:07:50, the current tally happens to agree with our count of five. At 10:11:30, the cashier's fresh tally shows **1**. T4 and T5 are on the previous page even though both happened less than four minutes ago. Adding the whole previous page would give **6** and bring back three expired payments. We need just part of that page.
 
-**How it works:**
-```
-Window 1: 10:00:00 - 10:05:00
-Window 2: 10:00:30 - 10:05:30
-Window 3: 10:01:00 - 10:06:00
-... (slides every 30 seconds)
-```
+### Sliding windows — how many payments were there at each scheduled snapshot?
 
-**Problem for our use case:**
-```
-Same problem as tumbling windows.
-Each transaction belongs to multiple windows,
-but we need ONE consistent count at query time,
-not one count per window.
-```
+Suppose a dashboard takes a five-minute snapshot every 30 seconds. The snapshots overlap, so they can span the 10:10 boundary. That's useful for tracking trends. The catch is deciding where each snapshot ends.
 
-**Why it fails:** Sliding windows still divide time artificially. We need continuous, real-time count, not discrete windows.
+T5 happened at **10:07:50**, between two scheduled endpoints.
 
----
+| Five-minute snapshot (end excluded) | Payments in the sample | Count |
+| --- | --- | ---: |
+| 10:02:30 up to 10:07:30 | T1–T3 | 3 |
+| 10:03:00 up to 10:08:00 | T1–T5 | 5 |
 
-### ❌ Session Windows (Gap-Based Grouping)
+The earlier snapshot misses both T4 and T5. The later one gives **5** here, but it also covers another ten seconds. Imagine a sixth purchase at 10:07:55. It would change the 10:08 snapshot to **6**, even though the answer at 10:07:50 should stay **5**.
 
-**How it works:**
-```
-Transactions grouped by inactivity gap.
-If gap > 5 minutes, start new session.
+A shorter slide gives more snapshots. The endpoints still follow a schedule. Use a sliding window when a scheduled count is what you want. For this check, each user's latest payment sets the endpoint.
 
-Timeline:
-10:05:00 - Txn1 ┐
-10:05:15 - Txn2 ├─ Session 1
-10:05:30 - Txn3 ┤ (gap < 5 min)
-10:07:45 - Txn4 ├─ (gap < 5 min from Txn3)
-10:07:50 - Txn5 ┘
+### Session windows — how many payments happened during one shopping visit?
 
-Result: All 5 in same session!
-```
+Imagine we keep a visit open as long as the shopper keeps coming back within five minutes of their previous purchase. Every new purchase extends the visit.
 
-**Problem for our use case:**
-```
-Query at 10:07:50: "Count in last 5 minutes?"
-Expected: 4 (Txn2, Txn3, Txn4, Txn5)
-         (Txn1 is 2:50 ago, outside 5-min window)
+The longest pause here is **3 minutes 40 seconds**, from T5 to T6. All six payments belong to one session, even though the visit spans **6 minutes 30 seconds**. The session total is **6**. Our five-minute count is **3**.
 
-Session result: 5
-              (All same session, no age filtering!)
+A session answers “Has the shopper taken a long break?” Our check asks “How old is each payment?” Someone could keep shopping for an hour without taking a five-minute break.
 
-Why? Session windows group by GAPS, not AGE.
-Txn1 to Txn5 have <5min gaps, so same session.
-Even though Txn1 is now 2:50 old!
-```
+## Why keep state for each user?
 
-**Why it fails:** Session windows care about consecutive activity, not event age. A transaction that's 2 minutes old and 7 minutes old can be in the same session if the gaps between them are small.
+Imagine the third batch arrives and all we saved was “5 payments totaling $370.” We know to add $90, but how much should we subtract? The total alone can't tell us which payments expired.
 
----
+Instead, keep the recent payments and their timestamps for each user. When the next batch arrives, combine it with the saved payments, find the latest event time, discard payments older than the cutoff, and save the remaining ones for next time.
 
-### ✅ What We Actually Need
+| Batch | New payments | Cutoff | Removed | Saved for next time | Count | Total |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| 1 | T1–T3 | 10:00:30 | None | T1–T3 | 3 | $225 |
+| 2 | T4, T5 | 10:02:50 | None | T1–T5 | 5 | $370 |
+| 3 | T6 | 10:06:30 | T1–T3 | T4–T6 | 3 | $235 |
 
-**Age-based filtering:**
-```
-Current time: 10:07:50
-Window size: 5 minutes
-Cutoff: 10:07:50 - 5:00 = 10:02:50
+Two details matter when reading [the sample script](rolling_transaction_count_stateful.py).
 
-Txn1 @ 10:05:00 = 2:50 ago  ✓ Keep
-Txn2 @ 10:05:15 = 2:35 ago  ✓ Keep
-Txn3 @ 10:05:30 = 2:20 ago  ✓ Keep
-Txn4 @ 10:07:45 = 0:05 ago  ✓ Keep
-Txn5 @ 10:07:50 = 0:00 ago  ✓ Keep
+- **Quiet periods.** The count changes when new data for the user is processed. If the customer stops shopping, the example doesn't publish a lower count every time a payment turns five minutes old. Cleaning up idle state is a separate task.
+- **Out-of-order payments.** The script takes the last row in the batch as the latest payment. Spark doesn't guarantee that ordering. To keep the reference time from moving backward, use the maximum event time across saved and incoming payments.
 
-Count = 5
-```
+See Spark's guides to [fixed and sliding windows](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.window.html), [session windows](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.functions.session_window.html) and [group state](https://spark.apache.org/docs/latest/api/scala/org/apache/spark/sql/streaming/GroupState.html).
 
-**Key difference:**
-- Windows: Artificial time boundaries (fixed intervals)
-- Age-based: Natural time boundaries (event age relative to now)
+## Implementing the count in PySpark
 
----
+The walkthrough below uses pseudocode to explain the stateful operation called `flatMapGroupsWithState` in Scala. In PySpark 3.4+, [`applyInPandasWithState`](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.GroupedData.applyInPandasWithState.html) gives the function access to saved state. Plain `applyInPandas` doesn't pass that state.
 
-## PySpark Options to Handle This
-
-### Option 1: Custom State Management with `flatMapGroupsWithState`
-
-**Available in:** Spark 3.0+ with `applyInPandas` wrapper  
-**Use case:** Our exact use case (age-based filtering with rolling decay)  
-**Complexity:** Medium  
-**Memory:** Bounded (you control what to store)  
-
-```python
-df.groupBy("user_id") \
-    .applyInPandas(
-        func=lambda key, pdfs, state: process_transaction_state(key, pdfs, state),
-        schema="user_id STRING, count LONG, ..."
-    )
-```
-
-**Pros:**
-- ✅ Full control over filtering logic
-- ✅ State persists across batches
-- ✅ Memory bounded (you choose what to keep)
-- ✅ Multiple outputs possible (different alerts)
-- ✅ Natural decay (count decreases automatically)
-
-**Cons:**
-- ✓ Need to manage state explicitly
-- ✓ More code than window()
-- ✓ Need checkpoint directory
-
----
-
-### Option 2: Window + Explode (Workaround, Not Recommended)
-
-**Idea:** Create a window per transaction with explode?
-
-```python
-# Don't do this!
-df.select(
-    col("user_id"),
-    col("amount"),
-    explode(array(/* generate array for each minute */)).as("minute")
-)
-.groupBy("user_id", "minute")
-.agg(count("*"))
-```
-
-**Problems:**
-- ❌ Massive data explosion
-- ❌ Memory intensive
-- ❌ Difficult to filter by age
-- ❌ Not designed for this use case
-
----
-
-### Option 3: Kafka Streams or Faust
-
-**If using Kafka topics:**
-You could use Kafka Streams with state stores, but that's a different tool.
-
-**For Spark:** Use Option 1 (custom state management)
-
----
+Keeping individual payments takes more space than keeping a counter. The five-minute cutoff limits the time span, but a busy customer can still have many payments in that span.
 
 ## How flatMapGroupsWithState Works
 
@@ -238,7 +128,7 @@ Input DataFrame:
 │ (1 transaction)          │
 └──────────────────────────┘
            ↓
-   Step 2: applyInPandas
+   Step 2: applyInPandasWithState
      (calls function for each group)
            ↓
 ┌─────────────────────────────────────────────┐
@@ -275,14 +165,14 @@ Output DataFrame:
 
 ### The Flow Step-by-Step
 
-**Micro-batch N (time 10:05:00)**
+**Micro-batch N (latest event 10:05:30)**
 
 ```
 1. Spark receives transactions for batch N
 2. Calls groupBy("user_id")
    → Creates groups: {user_123, user_456, ...}
 
-3. For EACH group, calls applyInPandas function
+3. For EACH group, calls the state function
    
    For group user_123:
    ┌────────────────────────────────────────┐
@@ -306,14 +196,14 @@ Output DataFrame:
    ✓ user_456 state saved
 ```
 
-**Micro-batch N+1 (time 10:07:45)**
+**Micro-batch N+1 (latest event 10:07:50)**
 
 ```
 1. Spark receives NEW transactions for batch N+1
 2. Calls groupBy("user_id") again
    → Creates groups: {user_123, user_456, ...}
 
-3. For EACH group, calls applyInPandas function
+3. For EACH group, calls the state function
 
    For group user_123:
    ┌────────────────────────────────────────┐
@@ -331,7 +221,7 @@ Output DataFrame:
    │ Filter by age                         │
    │ Yield: {user_id: 'user_123',          │
    │         count: 5,                      │
-   │         total: 410.0}                  │
+   │         total: 370.0}                  │
    │                                        │
    │ state.update(new_state)               │
    └────────────────────────────────────────┘
@@ -414,7 +304,7 @@ all_transactions = transactions_list + new_transactions
 
 ```python
 if new_transactions:
-    current_time = new_transactions[-1]["event_time"]
+    current_time = max(t["event_time"] for t in all_transactions)
     five_mins_ago = current_time - timedelta(minutes=5)
     
     filtered_transactions = [
@@ -428,20 +318,10 @@ else:
 **What's happening:**
 - Use latest transaction timestamp as reference point
 - Calculate cutoff: 5 minutes before latest
-- Keep only transactions after cutoff
+- Keep transactions at or after the cutoff
 - This creates the **rolling window** effect
 
-**Example:**
-```
-Latest txn at: 10:07:50
-Cutoff = 10:07:50 - 5 min = 10:02:50
-
-Txn @ 10:05:00 ≥ 10:02:50 ✓ Keep
-Txn @ 10:02:40 < 10:02:50  ❌ Remove (too old)
-Txn @ 10:07:50 ≥ 10:02:50 ✓ Keep
-```
-
-**Why:** This is the **automatic decay** - old transactions automatically get filtered out.
+At 10:11:30 the cutoff is 10:06:30. The filter removes T1, T2 and T3 and keeps T4, T5 and T6.
 
 ---
 
@@ -521,7 +401,7 @@ new_state = {
     "last_updated": datetime.now()
 }
 state.update(new_state)
-state.setTimeoutDuration("15 minutes")
+state.setTimeoutDuration(900000)
 ```
 
 **What's happening:**
@@ -566,7 +446,7 @@ Batch 3: state.exists = True  → Load from checkpoint
 
 ```python
 # Step A: Get reference time (latest event)
-current_time = new_transactions[-1]["event_time"]
+current_time = max(t["event_time"] for t in all_transactions)
 
 # Step B: Calculate cutoff (5 minutes ago)
 cutoff_time = current_time - timedelta(minutes=5)
@@ -601,7 +481,7 @@ Now, at time 10:11:30:
 │
 ├─ 10:05:15 (6:15 ago)  ❌ Outside 5-min window
 │
-├─ 10:05:30 (6:00 ago)  ❌ Outside 5-min window (exactly at boundary)
+├─ 10:05:30 (6:00 ago)  ❌ Outside 5-min window
 │
 ├─ 10:07:45 (3:45 ago) ✓ Within 5-min window
 │
@@ -617,24 +497,10 @@ Now, at time 10:11:30:
 **Auto-cleanup for inactive users:**
 
 ```python
-state.setTimeoutDuration("15 minutes")
+state.setTimeoutDuration(900000)
 ```
 
-**What happens:**
-- If user doesn't transact for 15 minutes
-- State is automatically deleted
-- Next transaction initializes fresh state
-- Prevents memory buildup
-
-**Timeline:**
-```
-10:05:00 - User transacts → State created, timeout set to 15 min
-10:10:00 - No transactions → Timeout active
-10:15:00 - No transactions → Timeout REACHED, state deleted
-10:20:00 - User transacts again → Fresh state created
-```
-
-**Why:** Prevents storing inactive users indefinitely (memory efficiency).
+For example, if Spark processes a user's batch at 10:05:00 and sets a 15-minute processing-time timeout, the earliest deadline is 10:20:00. When Spark invokes the timeout handler, check `state.hasTimedOut` and call `state.remove()` to clear the saved payments.
 
 ---
 
@@ -690,7 +556,7 @@ def multi_output_function(key, pdfs, state):
 
 ---
 
-## Complete Working Example with Watermark
+## Illustrative PySpark setup with a watermark
 
 ### Full Setup
 
@@ -768,6 +634,7 @@ def process_transaction_state(
     # Check if state has timed out
     if state.hasTimedOut:
         state.remove()
+        return
     
     # Load previous state
     if state.exists:
@@ -790,7 +657,7 @@ def process_transaction_state(
     
     # Filter by age (5 minutes)
     if new_txns:
-        current_time = new_txns[-1]["event_time"]
+        current_time = max(t["event_time"] for t in all_txns)
         cutoff = current_time - timedelta(minutes=5)
         filtered = [t for t in all_txns if t["event_time"] >= cutoff]
     else:
@@ -812,10 +679,10 @@ def process_transaction_state(
     
     # Set timeout timestamp
     # Convert latest event timestamp to milliseconds and add 15 minutes (900,000 ms)
-    # If no new transactions arrive within 15 minutes (event time),
+    # Once the watermark passes the deadline for an idle user,,
     # hasTimedOut will be True on next invocation
     if new_txns:
-        latest_timestamp_ms = int(new_txns[-1]["event_time"].timestamp() * 1000)
+        latest_timestamp_ms = int(current_time.timestamp() * 1000)
         timeout_ms = latest_timestamp_ms + 900000  # 15 minutes in milliseconds
         state.setTimeoutTimestamp(timeout_ms)
 
@@ -851,368 +718,18 @@ except KeyboardInterrupt:
         q.stop()
 ```
 
-### What Each Component Does
+### Which clock controls each decision?
 
-**Watermark:**
-```python
-.withWatermark("event_time", "10 minutes")
-```
+- **Five-minute count.** Use the latest payment time for this user. At 10:11:30, keep payments from 10:06:30 onward.
+- **Ten-minute watermark delay.** Spark tracks event-time progress across the stream. Suppose the watermark has reached 10:01:30. T1 at 10:05:00 is newer than the watermark, yet already too old for this user's five-minute count. The age filter still matters.
+- **Fifteen-minute timeout.** Use this to clean up inactive users. Choose the timeout mode based on which clock should drive cleanup.
 
-**Purpose:** Tells Spark to:
-- Allow events up to 10 minutes late
-- Drop events older than 10 minutes
-- Helps manage state memory
+| Timeout mode | How to set it in PySpark | When cleanup becomes eligible |
+| --- | --- | --- |
+| Processing time | `state.setTimeoutDuration(900000)` | If the batch runs at 10:12:00, the processing clock must advance to at least 10:27:00. |
+| Event time | `state.setTimeoutTimestamp(timeout_ms)` | For T6 at 10:11:30, set the deadline to 10:26:30 in epoch milliseconds. The watermark must pass that deadline. |
 
-**Example:**
-```
-Current time: 10:10:00
-Watermark: 10:10:00 - 10 min = 10:00:00
-
-Event @ 10:01:00 (9 min ago)   ✓ Accepted (before watermark)
-Event @ 9:50:00 (20 min ago)   ❌ Dropped (after watermark)
-Event @ 10:09:00 (1 min ago)   ✓ Accepted (before watermark)
-```
-
-**With state:**
-- Watermark drops late events before function sees them
-- Your age filter (5 min) works on remaining events
-- Together they manage memory and correctness
-
----
-
-## `setTimeoutDuration()` vs `setTimeoutTimestamp()` - Deep Dive
-
-### How Spark Automatically Tracks Latest Event Timestamp
-
-**The Key Question:** How does Spark know the latest event timestamp when you call `setTimeoutDuration()`?
-
-**Answer:** Spark's GroupState object internally tracks the **latest event_time** from the watermark and event stream for each group.
-
-```python
-# Inside Spark's GroupState (you don't see this, but it happens automatically):
-class GroupState:
-    def __init__(self):
-        self.latestTimestamp = None  # Tracks latest event_time
-        self.timeoutDuration = None
-    
-    def setTimeoutDuration(self, duration_str):
-        # Spark calculates:
-        # timeout_point = latestTimestamp + parse(duration_str)
-        # Example: 10:05:00 + 15 minutes = 10:20:00
-```
-
----
-
-### Example: User 123 Transaction Stream
-
-Let's trace through your rolling window with both approaches:
-
-#### **Scenario: User 123 transactions arriving**
-
-```
-Batch 1 arrives at 10:05:00:
-  Events in batch:
-  - user_123 @ 10:05:00, amount: $50
-  - user_123 @ 10:05:15, amount: $75
-  - user_123 @ 10:05:30, amount: $100
-
-Batch 2 arrives at 10:07:45:
-  Events in batch:
-  - user_123 @ 10:07:45, amount: $60
-  - user_123 @ 10:07:50, amount: $85
-
-Batch 3 arrives at 10:11:30:
-  Events in batch:
-  - user_123 @ 10:11:30, amount: $90
-
-Then silence for 15+ minutes...
-
-Batch 4 arrives at 10:30:00:
-  No events for user_123
-```
-
----
-
-### Approach 1: Using `setTimeoutDuration("15 minutes")`
-
-```python
-# Your function:
-def process_transaction_state(key, pdfs, state):
-    user_id = key[0]
-    
-    # ... load state, merge, filter logic ...
-    
-    # At the end:
-    state.update({"transactions": filtered})
-    state.setTimeoutDuration("15 minutes")  # ← Simple!
-```
-
-**How Spark handles this internally:**
-
-```
-BATCH 1 (arrives at 10:05:00):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called         │
-  │                                         │
-  │ Input events: 10:05:00, 10:05:15, 10:05:30
-  │                                         │
-  │ Spark internally knows:                │
-  │   latestEventTime = 10:05:30  ← Latest in batch
-  │                                         │
-  │ When you call:                         │
-  │   state.setTimeoutDuration("15 minutes")
-  │                                         │
-  │ Spark calculates:                      │
-  │   timeout = 10:05:30 + 15 min         │
-  │   timeout = 10:20:30                   │
-  │                                         │
-  │ Timeout set to: 10:20:30               │
-  └─────────────────────────────────────────┘
-
-BATCH 2 (arrives at 10:07:45):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called again   │
-  │                                         │
-  │ Input events: 10:07:45, 10:07:50       │
-  │                                         │
-  │ Spark internally knows:                │
-  │   latestEventTime = 10:07:50  ← NEW latest
-  │                                         │
-  │ When you call:                         │
-  │   state.setTimeoutDuration("15 minutes")
-  │                                         │
-  │ Spark recalculates:                    │
-  │   timeout = 10:07:50 + 15 min         │
-  │   timeout = 10:22:50  ← MOVED FORWARD! │
-  │                                         │
-  │ Timeout updated to: 10:22:50           │
-  └─────────────────────────────────────────┘
-
-BATCH 3 (arrives at 10:11:30):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called again   │
-  │                                         │
-  │ Input events: 10:11:30                 │
-  │                                         │
-  │ Spark internally knows:                │
-  │   latestEventTime = 10:11:30  ← NEW latest
-  │                                         │
-  │ When you call:                         │
-  │   state.setTimeoutDuration("15 minutes")
-  │                                         │
-  │ Spark recalculates:                    │
-  │   timeout = 10:11:30 + 15 min         │
-  │   timeout = 10:26:30  ← MOVED FORWARD AGAIN!
-  │                                         │
-  │ Timeout updated to: 10:26:30           │
-  └─────────────────────────────────────────┘
-
-BATCH 4 (arrives at 10:30:00 - NO new events for user_123):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called for     │
-  │ TIMEOUT handling (empty pdfs)           │
-  │                                         │
-  │ Input events: (empty)                  │
-  │                                         │
-  │ Spark internally knows:                │
-  │   latestEventTime = 10:11:30 ← NOT updated
-  │   currentWatermarkTime = 10:30:00      │
-  │   previousTimeout = 10:26:30           │
-  │                                         │
-  │ Spark checks:                          │
-  │   Is currentWatermarkTime > timeout?   │
-  │   Is 10:30:00 > 10:26:30? YES!         │
-  │                                         │
-  │ Result:                                │
-  │   state.hasTimedOut = True ✓           │
-  │   → state.remove() called              │
-  │   → User 123 state deleted from memory │
-  └─────────────────────────────────────────┘
-```
-
-**Summary: Spark automatically uses the latest event_time from watermark**
-
----
-
-### Approach 2: Using `setTimeoutTimestamp(timeout_ms)`
-
-```python
-# Your function:
-def process_transaction_state(key, pdfs, state):
-    user_id = key[0]
-    
-    # ... load state, merge, filter logic ...
-    
-    # At the end:
-    state.update({"transactions": filtered})
-    
-    # Manual calculation:
-    if new_txns:
-        latest_timestamp_ms = int(new_txns[-1]["event_time"].timestamp() * 1000)
-        timeout_ms = latest_timestamp_ms + 900000  # 15 min in ms
-        state.setTimeoutTimestamp(timeout_ms)  # ← You calculate it
-```
-
-**How this works step-by-step:**
-
-```
-BATCH 1 (arrives at 10:05:00):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called         │
-  │                                         │
-  │ new_txns[-1]["event_time"] = 10:05:30  │
-  │                                         │
-  │ Your code:                             │
-  │ latest_timestamp_ms = int(             │
-  │   10:05:30.timestamp() * 1000           │
-  │ )                                       │
-  │ = 1706245530000 ms                      │
-  │                                         │
-  │ timeout_ms = 1706245530000 + 900000    │
-  │           = 1706246430000 ms            │
-  │           = 10:20:30 (in human time)   │
-  │                                         │
-  │ state.setTimeoutTimestamp(timeout_ms)  │
-  │ Timeout set to: 10:20:30               │
-  └─────────────────────────────────────────┘
-
-BATCH 2 (arrives at 10:07:45):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called again   │
-  │                                         │
-  │ new_txns[-1]["event_time"] = 10:07:50  │
-  │                                         │
-  │ Your code:                             │
-  │ latest_timestamp_ms = int(             │
-  │   10:07:50.timestamp() * 1000           │
-  │ )                                       │
-  │ = 1706245670000 ms                      │
-  │                                         │
-  │ timeout_ms = 1706245670000 + 900000    │
-  │           = 1706246570000 ms            │
-  │           = 10:22:50 (in human time)   │
-  │                                         │
-  │ state.setTimeoutTimestamp(timeout_ms)  │
-  │ Timeout updated to: 10:22:50           │
-  └─────────────────────────────────────────┘
-
-BATCH 3 (arrives at 10:11:30):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called again   │
-  │                                         │
-  │ new_txns[-1]["event_time"] = 10:11:30  │
-  │                                         │
-  │ Your code:                             │
-  │ latest_timestamp_ms = int(             │
-  │   10:11:30.timestamp() * 1000           │
-  │ )                                       │
-  │ = 1706245890000 ms                      │
-  │                                         │
-  │ timeout_ms = 1706245890000 + 900000    │
-  │           = 1706246790000 ms            │
-  │           = 10:26:30 (in human time)   │
-  │                                         │
-  │ state.setTimeoutTimestamp(timeout_ms)  │
-  │ Timeout updated to: 10:26:30           │
-  └─────────────────────────────────────────┘
-
-BATCH 4 (arrives at 10:30:00 - NO new events):
-  ┌─────────────────────────────────────────┐
-  │ process_transaction_state called for     │
-  │ TIMEOUT handling (empty pdfs)           │
-  │                                         │
-  │ if new_txns:                           │
-  │    ← FALSE! (empty list)                │
-  │                                         │
-  │ No timeout timestamp set in this call   │
-  │ (because no new transactions)           │
-  │                                         │
-  │ Spark checks previous timeout:          │
-  │   previousTimeout = 10:26:30            │
-  │   currentWatermarkTime = 10:30:00       │
-  │   Is 10:30:00 > 10:26:30? YES!         │
-  │                                         │
-  │ Result:                                │
-  │   state.hasTimedOut = True ✓           │
-  │   → state.remove() called              │
-  │   → User 123 state deleted from memory │
-  └─────────────────────────────────────────┘
-```
-
----
-
-### Side-by-Side Comparison
-
-| Aspect | `setTimeoutDuration()` | `setTimeoutTimestamp()` |
-|--------|------------------------|------------------------|
-| **Who calculates?** | Spark (automatic) | You (manual) |
-| **What Spark uses?** | Watermark's latest event_time | Your calculated value |
-| **Code complexity** | 1 line | 3-4 lines |
-| **When called?** | Every batch | Only if new_txns exist |
-| **Timeout recalc** | Automatic on each batch | Manual, controlled by you |
-| **Error prone?** | Less (Spark handles it) | More (your calculation) |
-| **Flexibility** | Low | High |
-
----
-
-### Key Insight: How Spark Knows Latest Event Time
-
-Spark tracks this internally through the **watermark mechanism**:
-
-```python
-# Simplified view of what Spark does:
-
-class GroupStateManager:
-    def __init__(self):
-        self.groups = {}  # {group_key: GroupState}
-    
-    def processGroup(self, group_key, events, state):
-        # Update watermark's latest timestamp
-        for event in events:
-            self.watermark.advanceTime(event.event_time)
-        
-        # Call your function
-        result = user_function(group_key, events, state)
-        
-        # If you call setTimeoutDuration:
-        if state.timeoutDuration:
-            # Spark automatically uses watermark time:
-            state.timeoutPoint = self.watermark.latestTime + parse(state.timeoutDuration)
-        
-        return result
-```
-
-The watermark is the single source of truth for "what is the latest event time Spark has seen globally".
-
----
-
-### Which Should You Use?
-
-**Use `setTimeoutDuration("15 minutes")` when:**
-```python
-# Simple case - same timeout for all users
-state.setTimeoutDuration("15 minutes")
-# ✅ Cleaner code
-# ✅ Spark handles calculation
-# ✅ Less chance of bugs
-```
-
-**Use `setTimeoutTimestamp(timeout_ms)` when:**
-```python
-# Case 1: Conditional timeout
-if transaction_count > 10:
-    # High risk: keep longer
-    timeout_ms = latest_timestamp_ms + 1800000  # 30 min
-else:
-    # Low risk: clean sooner
-    timeout_ms = latest_timestamp_ms + 300000   # 5 min
-state.setTimeoutTimestamp(timeout_ms)
-
-# Case 2: Educational/Debug - explicit control
-# You see exactly what timeout is being set
-```
-
----
+Renew the timeout on each data call. Spark checks timeouts during triggers, so the callback can run later than the deadline. If the stream stops receiving events, the watermark can stall. On timeout, remove the state and return before processing any payments.
 
 ## Why `yield` Before `state.update()`?
 
@@ -1230,7 +747,7 @@ yield {
 
 # Step 6: Update state second
 state.update(new_state)
-state.setTimeoutDuration("15 minutes")
+state.setTimeoutDuration(900000)
 ```
 
 **This order is intentional and critical.**
@@ -1433,7 +950,7 @@ python rolling_transaction_count_stateful.py
 +--------+------------------+---------------+
 |user_id |transaction_count |total_amount   |
 +--------+------------------+---------------+
-|user_123|5                 |410.0          |
+|user_123|5                 |370.0          |
 +--------+------------------+---------------+
 ```
 
@@ -1457,18 +974,4 @@ python rolling_transaction_count_stateful.py
 
 ## Summary
 
-| Component | Purpose | Key Code |
-|-----------|---------|----------|
-| **Use Case** | Rolling 5-min transaction count for fraud detection | Automatic decay |
-| **Why not other windows** | Tumbling/Sliding = rigid boundaries; Sessions = gap-based | Age-based filtering needed |
-| **PySpark Option** | `applyInPandas` with state object | `flatMapGroupsWithState` |
-| **Architecture** | groupBy → state load → filter → output → state save | Checkpoint persistence |
-| **State Init** | Check exists() and get() or initialize | Fresh state per user |
-| **Business Logic** | Filter transactions older than 5 minutes | Age-based cutoff |
-| **Timeout** | Auto-cleanup for inactive users | 15-minute inactivity |
-| **Output** | Yield metrics, alerts | Multiple outputs possible |
-| **Watermark** | Drop old events, manage state memory | 10-minute grace period |
-
----
-
-**Production Ready. Tested with Spark 3.0+**
+Use tumbling windows for fixed reporting periods, sliding windows for overlapping snapshots, and sessions for visits separated by inactivity. Here the latest payment sets the end of the five-minute interval. Saving recent payments per user lets us subtract exactly the ones that have expired. That's how six payments in one visit become **three payments worth $235** at 10:11:30.
