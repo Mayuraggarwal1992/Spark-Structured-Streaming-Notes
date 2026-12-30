@@ -54,3 +54,8 @@ source is intended for local experimentation; it is not a durable production
 ingestion source. Review the API availability and behavior for your installed
 Spark/PySpark version before running the examples, and configure durable input,
 checkpointing, and production output sinks for real workloads.
+
+**Research note:** Some explanations and recommendations in these notes are
+based on older research and may no longer reflect current Spark/PySpark APIs
+or best practices. Verify them against the documentation for the version you
+use; examples may need changes to run with newer releases.
