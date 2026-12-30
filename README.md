@@ -1,61 +1,37 @@
-# Spark Structured Streaming Notes
+# Spark Structured Streaming notes
 
-This repository contains learning notes and PySpark examples about stateful
-processing in Spark Structured Streaming. The examples focus on tracking a
-user's transactions over a rolling five-minute period, including how per-key
-state is read, updated, and expired between streaming batches.
+A customer makes another purchase and their five-minute transaction count falls from **5 to 3**. This repo shows why that happens and how Spark remembers the right payments across micro-batches.
 
-## Repository contents
+1. [Read the design questions](custom_state/README.md) to compare SQL window frames, streaming windows and per-user state.
+2. [Download the notebook](custom_state/rolling_payments.ipynb) and import the `.ipynb` into Databricks Free Edition. Use serverless compute and a writable Unity Catalog schema with permission to create tables and a volume. Run setup once, then alternate the input and trigger cells. The notebook is self-contained.
+3. [Inspect the Python implementation](custom_state/rolling_transaction_count_stateful.py). It uses the same callback with a local socket source for experimentation.
 
-All current materials are in [`custom_state/`](custom_state/):
+The lab creates two managed Delta tables and a managed volume per run. An optional final cell removes that run's objects. It uses [AvailableNow](https://docs.databricks.com/aws/en/compute/serverless/limitations) to advance manually and [reads the checkpoint](https://docs.databricks.com/aws/en/structured-streaming/read-state) after each run.
 
-- [`README.md`](custom_state/README.md) — detailed walkthrough of the rolling
-  transaction-count use case and stateful processing concepts.
-- [`rolling_transaction_count_stateful.py`](custom_state/rolling_transaction_count_stateful.py)
-  — end-to-end example that reads JSON transactions from a local socket,
-  maintains per-user state, and writes results to the console.
-- [`flatMapGroupsWithState_detailed_explanation.py`](custom_state/flatMapGroupsWithState_detailed_explanation.py)
-  — step-by-step explanation of the state function, grouping, and yielded
-  results.
-- [`mapgroupswithstate_explained.py`](custom_state/mapgroupswithstate_explained.py)
-  — notes comparing `mapGroupsWithState`, `flatMapGroupsWithState`, and
-  alternative approaches in PySpark.
-- [`state_object_reference.py`](custom_state/state_object_reference.py)
-  — reference notes for state operations such as `exists`, `get`, `update`,
-  and timeout handling.
+## Local checks
 
-## Run the streaming example
+With Python and pandas installed, run the callback tests from the repository root.
 
-The runnable example expects a Python environment with a PySpark/Spark version
-that supports the stateful API used by the script, a compatible Java runtime,
-and a local TCP listener on port `9999`.
+```sh
+python -m unittest discover -s custom_state -v
+```
 
-1. Start a TCP listener in one terminal (for example, `nc -lk localhost 9999`
-   where netcat is available).
-2. From the repository root, start the example in another terminal:
+These tests use a stand-in for Spark state. The notebook exercises the actual stream, watermark and state store.
 
-   ```powershell
-   python .\custom_state\rolling_transaction_count_stateful.py
-   ```
+For a short exercise, [trace three callback calls](custom_state/flatMapGroupsWithState_detailed_explanation.py), [compare one output with several](custom_state/mapgroupswithstate_explained.py), or [compare timeout clocks](custom_state/state_object_reference.py). Run any of the three files directly with Python.
 
-3. Send one JSON object per line to the listener. For example:
+## Optional socket demo
 
-   ```json
-   {"user_id":"user_123","transaction_id":"txn_1","amount":50.0,"timestamp":"2024-01-26T10:05:00Z"}
-   ```
+Use a compatible Java runtime and PySpark 3.4+ with pandas and PyArrow. Start a listener such as `nc -lk 9999` in one terminal. In another run:
 
-The script prints the per-user rolling transaction count and related metrics
-to the console. Stop it with `Ctrl+C`.
+```sh
+python custom_state/rolling_transaction_count_stateful.py
+```
 
-## Scope and limitations
+Paste one JSON payment per line into the listener.
 
-These files are educational notes, not a packaged application. The socket
-source is intended for local experimentation; it is not a durable production
-ingestion source. Review the API availability and behavior for your installed
-Spark/PySpark version before running the examples, and configure durable input,
-checkpointing, and production output sinks for real workloads.
+```json
+{"user_id":"A","transaction_id":"T1","amount":50.0,"timestamp":"2025-01-01T10:05:00Z"}
+```
 
-**Research note:** Some explanations and recommendations in these notes are
-based on older research and may no longer reflect current Spark/PySpark APIs
-or best practices. Verify them against the documentation for the version you
-use; examples may need changes to run with newer releases.
+The console prints updates. Stop with Ctrl+C. The socket demo uses temporary state and cannot replay lost input. Use the notebook for repeatable batches and checkpoint inspection.
