@@ -1,14 +1,29 @@
-# Spark Structured Streaming notes
+# Spark Structured Streaming | When does a payment leave state?
 
-A customer makes another purchase and their five-minute transaction count falls from **5 to 3**. This repo shows why that happens and how Spark remembers the right payments across micro-batches.
+In one micro-batch, three purchases disappeared from the checkpoint. Spark reported `removed 0`. A few batches later, another customer bought something and Spark reported `removed 1`.
 
-1. [Read the design questions](custom_state/README.md) to compare SQL window frames, streaming windows and per-user state.
-2. [Download the notebook](custom_state/rolling_payments.ipynb) and import the `.ipynb` into Databricks Free Edition. Use serverless compute and a writable Unity Catalog schema with permission to create tables and a volume. Run setup once, then alternate the input and trigger cells. The notebook is self-contained.
-3. [Inspect the Python implementation](custom_state/rolling_transaction_count_stateful.py). It uses the same callback with a local socket source for experimentation.
+Both numbers were right. The first time, our Python function shortened the list of payments saved for user A. The second time, Spark called the timeout handler and we removed A's entire entry.
 
-The lab creates two managed Delta tables and a managed volume per run. An optional final cell removes that run's objects. It uses [AvailableNow](https://docs.databricks.com/aws/en/compute/serverless/limitations) to advance manually and [reads the checkpoint](https://docs.databricks.com/aws/en/structured-streaming/read-state) after each run.
+[Read the executed Databricks notebook](custom_state/rolling_payments_processed.ipynb) · [Walk through the design](custom_state/README.md) · [Run a fresh copy](custom_state/rolling_payments.ipynb)
 
-## Local checks
+## Where to look in the run
+
+| Notebook step | What to compare |
+|---|---|
+| 1 and 2 | One state key, several payments, one deadline. Why do all five payments show 10:12:50? |
+| 3 and 4 | The count falls from 5 to 3, then a late payment takes it back to 4 without moving the deadline. |
+| 5 and 6 | B keeps shopping. A's deadline stays fixed. Watch the watermark cross it in Spark batch 10. |
+| 7 | A's last summary is still in the audit table even though the checkpoint showed only B in step 6. |
+
+## Reproduce it on Databricks Free Edition
+
+Import the [fresh notebook](custom_state/rolling_payments.ipynb) on serverless compute. Choose a writable Unity Catalog schema where you can create two managed Delta tables and a volume. Run setup once. At each step, run `land(...)` and then `trigger()` before adding more rows. Keep the same checkpoint throughout. The optional cleanup cell removes that run's objects.
+
+The [executed copy](custom_state/rolling_payments_processed.ipynb) preserves the original code and captured results with updated explanations. The fresh lab also prints input counts, checks expected results and compares a batch SQL window with the streaming calculation. Spark batch IDs and state partition numbers can vary across runs.
+
+## Follow the Python code
+
+Start with [process_transaction_state](custom_state/rolling_transaction_count_stateful.py). The companion examples let you [trace the callback](custom_state/flatMapGroupsWithState_detailed_explanation.py), [compare one output with several](custom_state/mapgroupswithstate_explained.py) and [compare the two timeout clocks](custom_state/state_object_reference.py).
 
 With Python and pandas installed, run the callback tests from the repository root.
 
@@ -17,8 +32,6 @@ python -m unittest discover -s custom_state -v
 ```
 
 These tests use a stand-in for Spark state. The notebook exercises the actual stream, watermark and state store.
-
-For a short exercise, [trace three callback calls](custom_state/flatMapGroupsWithState_detailed_explanation.py), [compare one output with several](custom_state/mapgroupswithstate_explained.py), or [compare timeout clocks](custom_state/state_object_reference.py). Run any of the three files directly with Python.
 
 ## Optional socket demo
 
