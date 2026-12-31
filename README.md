@@ -1,50 +1,84 @@
-# Spark Structured Streaming | When does a payment leave state?
+# Custom state in PySpark Structured Streaming
 
-In one micro-batch, three purchases disappeared from the checkpoint. Spark reported `removed 0`. A few batches later, another customer bought something and Spark reported `removed 1`.
+[Open the executed Databricks notebook](custom_state/rolling_payments_processed.ipynb) · [Download the notebook](https://raw.githubusercontent.com/Mayuraggarwal1992/Spark-Structured-Streaming-Notes/main/custom_state/rolling_payments_processed.ipynb)
 
-Both numbers were right. The first time, our Python function shortened the list of payments saved for user A. The second time, Spark called the timeout handler and we removed A's entire entry.
+For a payment velocity check, I wanted to answer one question each time a customer's transactions arrived. **How many payments did they make in the five minutes up to and including their latest purchase, and how much did they spend?**
 
-[Read the executed Databricks notebook](custom_state/rolling_payments_processed.ipynb) · [Walk through the design](custom_state/README.md) · [Run a fresh copy](custom_state/rolling_payments.ipynb)
+I used `applyInPandasWithState` to keep recent payments for each customer. After each input step I read the checkpoint and compared it with the summaries written to Delta. The notebook includes the code, the input rows and the results from a Databricks Free Edition run.
 
-## Where to look in the run
+## What changed between batches?
 
-| Notebook step | What to compare |
+Start with customer A. Each step adds payments to the same stream. All times are UTC.
+
+| Step | New payments | Payments saved for A | Count | Total | A's timeout |
+|---|---|---|---:|---:|---|
+| 1 | T1, T2, T3 | T1, T2, T3 | 3 | $225 | 10:10:30 |
+| 2 | T4, T5 | T1 through T5 | 5 | $370 | 10:12:50 |
+| 3 | T6 at 10:11:30 | T4, T5, T6 | 3 | $235 | 10:16:30 |
+| 4 | Three late payments, including one for X | T4, T5, T8, T6 | 4 | $255 | 10:16:30 |
+
+In step 3, A spends another $90 and the total **drops**. Counting back from 10:11:30 gives a cutoff of 10:06:30. The first three payments have aged out, taking $225 off the previous total. If all we had saved was the count and total, we wouldn't know how much to subtract.
+
+## Why not use a window?
+
+On a landed table, an analytical window with `partitionBy` and `rangeBetween` is a good fit for a result per payment. Spark [doesn't support that frame directly on a streaming DataFrame](https://spark.apache.org/docs/latest/sql-error-conditions.html#non_time_window_not_supported_in_streaming). Running it inside `foreachBatch` would give us only T6 in step 3 unless we also read previous payments.
+
+| Option | When it fits | What happens here |
+|---|---|---|
+| Tumbling, five minutes | A report per clock block | At 10:11:30 the block starting at 10:10 contains only T6. T4 and T5 are across the boundary. The block gives **1**, we need **3**. |
+| Sliding, every 30 seconds | A dashboard refreshed on a schedule | T5 arrives at 10:07:50. The snapshot ending at 10:07:30 has **3**. The one ending at 10:08 has **5** here, but it would also include a purchase at 10:07:55. That later purchase shouldn't change the answer at T5. |
+| Session, five-minute gap | A total for one shopping visit | The longest pause is 3 minutes 40 seconds. All **6** belong to one visit, even though only **3** are recent at T6. |
+
+## Why do all five payments show the same deadline?
+
+In step 2, Spark passes the Python function A's key, an iterator containing T4 and T5, and the state saved from step 1. The function combines the incoming payments with T1 through T3, finds the latest event time and saves the filtered list.
+
+The [checkpoint](https://docs.databricks.com/aws/en/structured-streaming/read-state) has one entry for A in partition 106. The notebook expands the list into five rows for display. They all show 10:12:50 because the deadline belongs to A. T1 at 10:05:00 still ages out after 10:10:00. T5 at 10:07:50 keeps the entry useful until 10:12:50.
+
+That's why three payments disappear in step 3 while Spark reports `removed 0`. We shortened the list. The key survived.
+
+## Can a late payment change the count without moving the deadline?
+
+Yes. In step 4, A's latest payment is still 10:11:30. The previous watermark is 10:01:30 and A's five-minute cutoff is 10:06:30.
+
+| Incoming payment | What happens |
 |---|---|
-| 1 and 2 | One state key, several payments, one deadline. Why do all five payments show 10:12:50? |
-| 3 and 4 | The count falls from 5 to 3, then a late payment takes it back to 4 without moving the deadline. |
-| 5 and 6 | B keeps shopping. A's deadline stays fixed. Watch the watermark cross it in Spark batch 10. |
-| 7 | A's last summary is still in the audit table even though the checkpoint showed only B in step 6. |
+| X at 09:40 | Older than the watermark. Spark filters it before the callback. |
+| A's T7 at 10:04 | Reaches Python but falls outside A's five-minute interval. |
+| A's T8 at 10:09 | Adds $20 without changing A's latest event or deadline. |
 
-## Reproduce it on Databricks Free Edition
+The saved progress lines in steps 4 and 5 say `watermark None`. The surrounding progress lines give the watermark context. The checkpoint shows which payments survived.
 
-Import the [fresh notebook](custom_state/rolling_payments.ipynb) on serverless compute. Choose a writable Unity Catalog schema where you can create two managed Delta tables and a volume. Run setup once. At each step, run `land(...)` and then `trigger()` before adding more rows. Keep the same checkpoint throughout. The optional cleanup cell removes that run's objects.
+## If the deadline keeps moving, when does A disappear?
 
-The [executed copy](custom_state/rolling_payments_processed.ipynb) preserves the original code and captured results with updated explanations. The fresh lab also prints input counts, checks expected results and compares a batch SQL window with the streaming calculation. Spark batch IDs and state partition numbers can vary across runs.
+A stops shopping. The deadline stays at **10:16:30**, five minutes after A's latest payment. B can still advance the stream's watermark. In step 6 B buys something at 10:27:30. Subtract the ten-minute watermark delay and the new target is 10:17:30.
 
-## Follow the Python code
+| Spark batch in this run | Watermark used | A's deadline | What the progress log shows |
+|---|---|---|---|
+| 9 | 10:15:30 | 10:16:30 | 2 keys, 0 removed |
+| 10 | 10:17:30 | 10:16:30 | 1 key, 1 removed |
 
-Start with [process_transaction_state](custom_state/rolling_transaction_count_stateful.py). The companion examples let you [trace the callback](custom_state/flatMapGroupsWithState_detailed_explanation.py), [compare one output with several](custom_state/mapgroupswithstate_explained.py) and [compare the two timeout clocks](custom_state/state_object_reference.py).
+Spark can invoke the timeout callback once the effective watermark **passes** 10:16:30. Equality isn't enough. The callback receives empty input and runs:
 
-With Python and pandas installed, run the callback tests from the repository root.
-
-```sh
-python -m unittest discover -s custom_state -v
+```python
+if state.hasTimedOut:
+    state.remove()
+    return
 ```
 
-These tests use a stand-in for Spark state. The notebook exercises the actual stream, watermark and state store.
+Compare the two tables in step 6. The checkpoint contains only B. The audit table still says A had four payments worth $255. Cleanup changes what Spark remembers for next time. It doesn't retract a published result or emit a zero.
 
-## Optional socket demo
+**Why choose event time?** If ingestion pauses for twenty minutes, the next payment could still be just one minute later on the receipt. A processing-time timeout could discard useful history. The trade-off is that cleanup can stall when event time stops advancing. Spark documents both clocks and the strict deadline comparison in [GroupState](https://spark.apache.org/docs/latest/api/scala/org/apache/spark/sql/streaming/GroupState.html).
 
-Use a compatible Java runtime and PySpark 3.4+ with pandas and PyArrow. Start a listener such as `nc -lk 9999` in one terminal. In another run:
+## Why did one trigger produce two Spark batches?
 
-```sh
-python custom_state/rolling_transaction_count_stateful.py
-```
+Batch 9 processes B's payment using the earlier watermark. [AvailableNow](https://spark.apache.org/docs/3.5.6/structured-streaming-programming-guide.html#triggers) runs a final batch without new input to use the advanced watermark. In this run, that extra pass is where A disappears.
 
-Paste one JSON payment per line into the listener.
+## Run it yourself
 
-```json
-{"user_id":"A","transaction_id":"T1","amount":50.0,"timestamp":"2025-01-01T10:05:00Z"}
-```
+1. Import the [notebook](custom_state/rolling_payments_processed.ipynb) into Databricks Free Edition on serverless compute. Use a Unity Catalog schema where you can create two Delta tables and a volume.
+2. Clear the saved outputs and run setup once. Each run gets fresh names. Keep the same checkpoint for all seven steps.
+3. Run each `land(...)` cell followed by its trigger before inserting more data. Compare the audit table with the state store. Batch IDs and partition numbers can vary.
+4. Use the optional cleanup cell after you've finished inspecting the results.
 
-The console prints updates. Stop with Ctrl+C. The socket demo uses temporary state and cannot replay lost input. Use the notebook for repeatable batches and checkpoint inspection.
+The notebook produces one summary per active user per micro-batch. It assumes unique payments and whole-dollar amounts. The dictionary loop makes the merge easy to inspect, but a busy user's history still has to fit in memory. Late payments can revise the current summary without rewriting past decisions.
